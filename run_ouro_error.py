@@ -85,6 +85,8 @@ def parse_args():
                    help="measure e_{t+1} = p_t + q_t (propagation vs injection)")
     p.add_argument("--jacobian", action="store_true",
                    help="test whether J_t and B_t are loop-invariant")
+    p.add_argument("--operators", action="store_true",
+                   help="per-loop values of J_t and B_t at the original weights, no dW")
     p.add_argument("--n-probes", type=int, default=4,
                    help="random probe directions for the finite-difference Jacobian")
     p.add_argument("--probe-delta", type=float, default=1e-2,
@@ -496,6 +498,131 @@ def jacobian_config(model, targets, stash, label, cfg, args, eval_tokens, device
     return per_rows, pair_rows
 
 
+def operator_config(model, targets, stash, args, eval_tokens, device, label, cfg):
+    """J_t = dF/dh and B_t = dF/dW at one weight setting, along that setting's trajectory.
+
+    label "FP" uses the original weights. A quantization config uses W_q = Q(W),
+    so the linearization point is the quantized model rather than the FP one.
+    B_t is not multiplied by dW: ||B_t u|| / ||u|| for a unit weight-space probe.
+    The probe step is the same absolute size for every config.
+    """
+    T = args.loops
+    n_probes = args.n_probes
+    gen = torch.Generator(device="cpu").manual_seed(SEED)
+    n_weight = sum(m.weight.numel() for _, m in targets)
+    w_norm = math.sqrt(sum(float(w.pow(2).sum()) for w in stash))
+    # ||δW||_F = 1e-3 ||W_fp||_F, then divide it back out so the gain is ||B u|| at ||u||=1
+    rel = 1e-3
+    delta_w = rel * w_norm
+    scale = delta_w / math.sqrt(n_weight)
+    restore_weights(targets, stash)
+    if cfg is not None:
+        quantize_in_place(targets, cfg, args.group_size)
+    op_stash = [m.weight.data.detach().clone() for _, m in targets]
+
+    def restore_op():
+        for (_, m), w in zip(targets, op_stash):
+            m.weight.data.copy_(w)
+
+    acc_j = [0.0] * T
+    acc_b = [0.0] * T
+    cos_j = {(t, REF): 0.0 for t in range(T) for REF in range(T)}
+    cos_b = {(t, REF): 0.0 for t in range(T) for REF in range(T)}
+    n_cos = 0
+    nb = 0
+
+    def add_probe(weights_scale):
+        if weights_scale == 0.0:
+            return
+        for _, m in targets:
+            noise = torch.randn(m.weight.shape, generator=gen, dtype=torch.float32)
+            m.weight.data.add_(noise.to(m.weight.device, m.weight.dtype), alpha=weights_scale)
+
+    with torch.inference_mode():
+        for ids in iter_batches(eval_tokens, args.batch_size, device):
+            ctx = make_loop_ctx(model, ids)
+            restore_op()
+            h_fp, h = [], ctx["embed"]
+            for _ in range(T):
+                h = one_loop(model, h, ctx)
+                h_fp.append(h)
+            base = [ctx["embed"]] + h_fp[:-1]
+            f0 = [one_loop(model, base[t], ctx) for t in range(T)]
+
+            ref = sum(_tok_norm(x) for x in base) / T
+            vnorm = args.probe_delta * ref
+            jv = [[None] * T for _ in range(n_probes)]
+            for k in range(n_probes):
+                v = torch.randn(base[0].shape, generator=gen, dtype=torch.float32).to(device)
+                v = v * (vnorm / _tok_norm(v))
+                for t in range(T):
+                    jv[k][t] = (one_loop(model, base[t] + v, ctx) - f0[t]).float()
+
+            bu = [[None] * T for _ in range(n_probes)]
+            for k in range(n_probes):
+                add_probe(scale)
+                for t in range(T):
+                    bu[k][t] = (one_loop(model, base[t], ctx) - f0[t]).float() / delta_w
+                restore_op()
+
+            nb += 1
+            for t in range(T):
+                acc_j[t] += sum(_tok_norm(jv[k][t]) for k in range(n_probes)) / n_probes / vnorm
+                acc_b[t] += sum(_tok_norm(bu[k][t]) for k in range(n_probes)) / n_probes
+            for t in range(T):
+                for s in range(T):
+                    cos_j[(t, s)] += sum(_tok_cos(jv[k][t], jv[k][s]) for k in range(n_probes)) / n_probes
+                    cos_b[(t, s)] += sum(_tok_cos(bu[k][t], bu[k][s]) for k in range(n_probes)) / n_probes
+            n_cos += 1
+            print(f"  {label} batch {nb} done", flush=True)
+
+    restore_weights(targets, stash)
+    rows = []
+    for t in range(T):
+        rows.append({
+            "model": "ouro_1.4b",
+            "quant": label,
+            "loop": t + 1,
+            "J_gain": acc_j[t] / nb,
+            "B_gain": acc_b[t] / nb,
+            "cos_J_to_loop4": cos_j[(t, 3)] / n_cos,
+            "cos_B_to_loop4": cos_b[(t, 3)] / n_cos,
+        })
+    return rows
+
+
+def plot_operators(rows, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    colors = {"FP": "#111111", "INT8": "#1f77b4", "FP8": "#2ca02c", "INT4": "#d62728"}
+    labels = [q for q in ("FP", "INT8", "FP8", "INT4") if any(r["quant"] == q for r in rows)]
+    fig, axes = plt.subplots(2, 2, figsize=(11.2, 7.2))
+    panels = (
+        (axes[0][0], "J_gain", r"$J_t$ gain  $||J_t v||/||v||$"),
+        (axes[0][1], "B_gain", r"$B_t$ gain  $||B_t u||/||u||$"),
+        (axes[1][0], "cos_J_to_loop4", r"$\cos(J_t v,\ J_4 v)$"),
+        (axes[1][1], "cos_B_to_loop4", r"$\cos(B_t u,\ B_4 u)$"),
+    )
+    for ax, key, title in panels:
+        for lab in labels:
+            s = sorted([r for r in rows if r["quant"] == lab], key=lambda r: r["loop"])
+            style = dict(marker="o", color=colors[lab], label=lab, lw=2)
+            if lab == "FP":
+                style["linestyle"] = "--"
+                style["marker"] = "s"
+            ax.plot([r["loop"] for r in s], [r[key] for r in s], **style)
+        ax.set_title(title)
+        ax.set_xlabel("loop")
+        ax.set_xticks(range(1, 9))
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
+    axes[1][0].set_ylim(-0.05, 1.05)
+    axes[1][1].set_ylim(-0.05, 1.05)
+    fig.suptitle(r"Ouro-1.4B: $J_t=\partial F/\partial h$ and $B_t=\partial F/\partial W$ at each weight precision")
+    fig.tight_layout()
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
 def plot_jacobian(pair_rows, per_rows, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     labels = _labels(pair_rows)
@@ -786,6 +913,23 @@ def run():
     targets = quant_targets(model, args.quant_lm_head)
     print(f"quant targets: {len(targets)} Linears", flush=True)
     stash = stash_weights(targets)
+
+    if args.operators:
+        print("=== J_t and B_t at FP and each quantization ===", flush=True)
+        rows = []
+        for label, cfg in [("FP", None)] + [(q, QUANT_CONFIGS[q]) for q in args.configs]:
+            print(f"--- {label} ---", flush=True)
+            part = operator_config(model, targets, stash, args, eval_tokens, device, label, cfg)
+            for r in part:
+                print(f"  loop {r['loop']}: J_gain={r['J_gain']:.4f}  B_gain={r['B_gain']:.6f}  "
+                      f"cos(J,J4)={r['cos_J_to_loop4']:.4f}  cos(B,B4)={r['cos_B_to_loop4']:.4f}",
+                      flush=True)
+            rows.extend(part)
+            write_csv(out_dir / "ouro_Jt_Bt_values.csv", rows)
+        restore_weights(targets, stash)
+        plot_operators(rows, out_dir / "plots" / "ouro_Jt_Bt_values.png")
+        print("done (operators)", flush=True)
+        return
 
     if args.jacobian:
         per_all, pair_all = [], []

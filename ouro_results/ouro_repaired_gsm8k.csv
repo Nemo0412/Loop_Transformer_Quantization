@@ -1,0 +1,2 @@
+quant,loops,n_problems,accuracy,n_correct,J,b_rms
+INT8,2,200,0.695,139,1,0.01360894
