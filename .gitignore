@@ -15,3 +15,11 @@ ouro_smoke/
 *.log
 .DS_Store
 *.pt
+
+.local_test_deps/
+logs/
+/runs/
+*.lock
+*.tmp
+*.ids
+.done_*

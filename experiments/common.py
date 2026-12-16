@@ -37,7 +37,9 @@ def clean(x):
 def save(model, name, obj):
     d = ROOT / "results" / model
     d.mkdir(parents=True, exist_ok=True)
-    (d / f"{name}.json").write_text(json.dumps(clean(obj), indent=1))
+    tmp = d / f".{name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(clean(obj), indent=1))
+    tmp.replace(d / f"{name}.json")
 
 
 def load(model, name):

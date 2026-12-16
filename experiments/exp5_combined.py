@@ -2,6 +2,7 @@
 
 GSM8K: 8-shot chain of thought, greedy, same prompts as the earlier runs in this repo.
 """
+import os
 import common
 from common import log
 
@@ -100,10 +101,14 @@ def generate(prompts, sched, codec):
     return txt
 
 
-name = "exp5_gsm8k" if a.gsm else "exp5_combined"
+name = ("exp5_gsm8k_all" if a.gsm==1319 else "exp5_gsm8k") if a.gsm else "exp5_combined"
+# Keep both planes on device during mixed-precision generation, avoiding per-token PCIe transfers.
+if a.gsm and lm.offload and os.getenv("GSM_RESIDENT","1")=="1":
+    lm.offload=False
+    lm.variants["fp"]={n:m.weight.data for n,m in lm.linears}
 res = dict(model=a.model, T=T, late=late, kv_bits=KB, wmethod=a.wmethod, rows=[])
 if a.gsm:
-    from run_ouro_gsm8k import build_prompt, extract_gold, extract_pred
+    from gsm_prompt import build_prompt, extract_gold, extract_pred
 
     items = data.gsm8k(a.gsm)
 else:

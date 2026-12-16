@@ -1,0 +1,3 @@
+hpc/*.sh text eol=lf
+hpc/*.sbatch text eol=lf
+results/seven/*.csv text eol=lf

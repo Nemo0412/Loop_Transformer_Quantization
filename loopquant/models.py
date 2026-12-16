@@ -1,4 +1,4 @@
-"""One interface over five pretrained looped LMs.
+"""One interface over seven pretrained looped LMs.
 
     ids -> embed -> [shared core] x T -> readout -> logits
 
@@ -20,6 +20,8 @@ import torch.nn.functional as F
 
 DATA = os.environ.get("LOOPQUANT_DATA", "/mnt/ssd_ext/lls/loopquant_data")
 MODELS = {
+    "think14": dict(id="ByteDance/Ouro-1.4B-Thinking", family="ouro", T=4, mem=12),
+    "think26": dict(id="ByteDance/Ouro-2.6B-Thinking", family="ouro", T=4, mem=16, small_batch=True),
     "ouro1.4b": dict(id="ByteDance/Ouro-1.4B", family="ouro", T=4, mem=6),
     "ouro2.6b": dict(id="ByteDance/Ouro-2.6B", family="ouro", T=4, mem=7, small_batch=True),
     "rllama1.4b": dict(id=f"{DATA}/rllama", family="raven", T=32, mem=6),
@@ -32,14 +34,20 @@ class LoopModel:
     def __init__(self, name, device="cuda:0", mem_gb=None):
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-        spec = MODELS[name]
+        spec = MODELS[name].copy()
+        if os.path.isfile(f"{DATA}/models/{name}/config.json"):
+            spec["id"] = f"{DATA}/models/{name}"
         self.name, self.family = name, spec["family"]
+        self.match_native = name == "think26"
+        if self.match_native and torch.device(device).type == "cuda":
+            # Keep fused attention dispatch consistent between native, hooks and plain forwards.
+            torch.backends.cuda.enable_cudnn_sdp(False)
         self.T = int(os.environ.get("LOOPQUANT_T", spec["T"]))  # LOOPQUANT_T: run with another number of loops
         self.device = torch.device(device)
         if self.device.type == "cuda":  # the GPUs are shared with other jobs: never grow past mem_gb
             mem_gb = mem_gb or float(os.environ.get("LOOPQUANT_MEM_GB", 0)) or spec["mem"]
             total = torch.cuda.get_device_properties(self.device).total_memory
-            torch.cuda.set_per_process_memory_fraction(mem_gb * 2**30 / total, self.device)
+            torch.cuda.set_per_process_memory_fraction(min(0.97, mem_gb * 2**30 / total), self.device)
         if self.family == "loopedlm":
             from transformers import PreTrainedTokenizerFast
 
@@ -52,6 +60,14 @@ class LoopModel:
             self.blocks = list(self.m.core)
             self.groups = [("adapter", self.m.adapter)] + [(f"core{i}", b) for i, b in enumerate(self.blocks)]
             return self._finish()
+        # Transformers 4.55 derives the import package from the folder name.
+        # Use a job-local alias without dots so relative Python imports resolve.
+        if "." in os.path.basename(spec["id"]) and os.path.isdir(spec["id"]):
+            from pathlib import Path
+            import tempfile
+            alias=Path(tempfile.mkdtemp())/name.replace(".","_")
+            alias.symlink_to(Path(spec["id"]).resolve(),target_is_directory=True)
+            spec["id"]=str(alias)
         self.tok = AutoTokenizer.from_pretrained(spec["id"], trust_remote_code=True)
         cfg = AutoConfig.from_pretrained(spec["id"], trust_remote_code=True)
         kw = dict(config=cfg, trust_remote_code=True, torch_dtype=torch.bfloat16)
@@ -69,7 +85,7 @@ class LoopModel:
             self.groups = [(f"layer{i}", b) for i, b in enumerate(self.blocks)]
         else:
             tr = self.m.transformer
-            if hasattr(self.m, "freqs_cis"):  # .to(bf16) at load time would corrupt RoPE
+            if hasattr(self.m, "_precompute_freqs_cis") and not hasattr(self.m,"rotary_emb"):  # .to(bf16) at load time would corrupt RoPE
                 f = self.m._precompute_freqs_cis()
                 self.m.freqs_cis = f.float().to(self.device)
             self.blocks = list(tr.core_block)
@@ -133,6 +149,7 @@ class LoopModel:
         torch.cuda.empty_cache()
 
     def use(self, variant):
+        if self.live == variant: return
         w = self.variants[variant]
         if self.offload:
             if self.live != variant:
@@ -152,7 +169,13 @@ class LoopModel:
             position_ids = torch.arange(pos, pos + n, device=ids.device)[None]
         if self.family == "ouro":
             h = self.m.model.embed_tokens(ids)
-            return h, dict(rope=self.m.model.rotary_emb(h, position_ids), mask=mask)
+            if getattr(self, "match_native", False) and mask is None and cache is None:
+                from transformers.masking_utils import create_causal_mask
+                mask = create_causal_mask(config=self.m.config, input_embeds=h,
+                    attention_mask=None, cache_position=position_ids[0],
+                    past_key_values=None, position_ids=position_ids)
+            return h, dict(rope=self.m.model.rotary_emb(h, position_ids), mask=mask,
+                           pos_ids=position_ids)
         m = self.m
         if self.family == "loopedlm":
             position_ids = position_ids.expand(ids.shape)
@@ -165,19 +188,25 @@ class LoopModel:
         if m.emb_scale != 1:
             e = e * m.emb_scale
         rope = m.rotary_emb(e, position_ids) if hasattr(m, "rotary_emb") else m.freqs_cis[:, pos:pos + n]
-        for b in m.transformer.prelude:
-            e = b(e, rope, -1, None, None)
+        for i,b in enumerate(m.transformer.prelude):
+            e = b(e, rope, i, None, cache)
         # Raven models start from random noise: fix it so FP and quantized runs share it.
         torch.manual_seed(1234 + seed)
-        return m.initialize_state(e), dict(rope=rope, e=e)
+        return m.initialize_state(e), dict(rope=rope, e=e, outer=cache)
 
     def loop(self, h, ctx, t, kv=None):
         if kv is not None:
             kv.loop = t
         if self.family == "ouro":
+            extra = {}
+            step = 0  # Cache hooks expect local layer indices and already track the loop.
+            if getattr(self, "match_native", False):
+                extra = dict(position_ids=ctx["pos_ids"], cache_position=ctx["pos_ids"][0])
+                if kv is None:
+                    step = t
             for i, b in enumerate(self.blocks):
                 h = b(h, attention_mask=ctx["mask"], past_key_value=kv, use_cache=False,
-                      position_embeddings=ctx["rope"], current_ut=0)
+                      position_embeddings=ctx["rope"], current_ut=step, **extra)
                 h = h[0] if isinstance(h, tuple) else h
             return self.m.model.norm(h)
         if self.family == "loopedlm":
@@ -201,8 +230,8 @@ class LoopModel:
         tr = self.m.transformer
         if self.name.startswith("huginn"):
             h = tr.ln_f(h)
-        for b in tr.coda:
-            h = b(h, ctx["rope"], -1, None, None)
+        for i,b in enumerate(tr.coda):
+            h = b(h, ctx["rope"], len(tr.prelude)+i, None, ctx["outer"])
         return tr.ln_f(h)
 
     def rollout(self, ids, schedule="fp", T=None, seed=0, kv=None, on_loop=None, h0=None, start=0):

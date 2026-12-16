@@ -1,5 +1,13 @@
 # Quantizing looped transformers
 
+## Seven-model evaluation
+
+[Full results](results/seven/tables.md) · [WikiText-2 and LAMBADA](results/seven/slide24.csv) · [GSM8K](results/seven/slide27.csv) · [Sample counts and revisions](results/seven/audit.csv) · [Reproduction guide](SEVEN_MODELS.md)
+
+The extension adds Ouro Thinking 1.4B and 2.6B, evaluates R-Llama and Huginn on GSM8K, and fills both missing LoopedMoE 4-bit cache settings. All seven models have six WikiText-2 and LAMBADA configurations and eight GSM8K configurations. Run `python experiments/verify_seven.py` to check all 140 scores offline.
+
+## Original five-model experiments
+
 A looped (recurrent-depth) transformer runs one shared block `T` times. The weights are stored once,
 but they are read in every loop, every loop writes its own KV cache, and the same rounding error
 enters in every loop. This course project asks which properties of the loop help us quantize

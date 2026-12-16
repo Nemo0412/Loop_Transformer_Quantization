@@ -41,7 +41,7 @@ alpha = st.alpha()
 # ------------------------------------------------------------------------------------------------ transfer
 if "transfer" in todo:
     mod = dict(lm.linears)
-    step = {"ouro1.4b": 4, "ouro2.6b": 8, "loopedmoe8.8b": 4}.get(a.model, 1)  # a subset of the layers  is enough here
+    step = {"think14": 4, "think26": 8, "ouro1.4b": 4, "ouro2.6b": 8, "loopedmoe8.8b": 4}.get(a.model, 1)  # a subset of the layers  is enough here
     sites = [(gi, lm.kind(s[0]), s) for gi, (g, _) in enumerate(lm.groups) if gi % step == step // 2 for s in lm.sites(g)
              if ".experts." not in s[0]]  # an expert can get no token at all in a loop, so it has no samples to compare
     L = list(range(T)) if T <= 8 else [0, 1, 3, 7, 15, 31]
